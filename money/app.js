@@ -4,7 +4,7 @@
    only shows what comes back. Vanilla JS, no build step. */
 (() => {
   'use strict';
-  const APP_VERSION = '2026.10.29-2'; // keep in sync with the ?v= tags in index.html
+  const APP_VERSION = '2026.12.16-1'; // keep in sync with the ?v= tags in index.html
   const CFG = window.APP_CONFIG || {};
   const TZ = CFG.TIME_ZONE || 'America/Detroit';
   const app = document.getElementById('app'), sheet = document.getElementById('sheet');
@@ -105,11 +105,13 @@
     const r = route();
     document.querySelectorAll('#tabs a').forEach((a) => a.classList.toggle('on', a.getAttribute('href') === '#/' + (r.parts[0] || '')));
     document.getElementById('setuptab').hidden = !isAdmin();
+    document.getElementById('brieftab').hidden = !isAdmin();
     try {
       if (r.parts[0] === 'transactions') await viewTransactions(r.f);
       else if (r.parts[0] === 'budgets') await viewBudgets(r.f);
       else if (r.parts[0] === 'account' && r.parts[1]) await viewAccount(r.parts[1], r.f);
       else if (r.parts[0] === 'setup') await viewSetup();
+      else if (r.parts[0] === 'brief') await viewBrief();
       else await viewHome();
     } catch (e) { app.innerHTML = `<p class="pad err">Something went wrong: ${esc(e.message || e)}</p>`; }
     window.scrollTo(0, 0);
@@ -355,6 +357,7 @@
     const sync = (await sb.from('money_sync').select('*').eq('id', 1).maybeSingle()).data;
     const peopleBoxes = (name, list) => `<div class="people">${M.map((m) => `<label><input type="checkbox" name="${name}" value="${m.user_id}" ${list.includes(m.user_id) ? 'checked' : ''}>${esc(first(m.user_id))}</label>`).join('')}</div>`;
     app.innerHTML = `<div class="stack"><div><span class="eyebrow">Kevin only</span><h1>Setup</h1></div>
+      <div class="callout">Money in each person's 7 AM brief is switched on and off in <a href="#/brief">Daily brief</a>.</div>
       <section class="card"><h3>Sync from Copilot Money</h3>
         <div class="note">${sync && sync.last_sync_at ? `Last sync ${new Date(sync.last_sync_at).toLocaleString('en-US', { timeZone: TZ })}: ${esc(sync.last_result || '')}` : 'No sync has run yet.'}</div>
         <div class="row"><button class="linkbtn" id="showkey">Show sync key</button><button class="linkbtn" id="rotkey">Rotate key</button></div><div class="code" id="key" hidden></div>
@@ -477,6 +480,51 @@
       rows.push({ date: mdy(l[ix.date]), clearing: mdy(l[ix.clearing]), merchant: String(l[ix.merchant] || '').trim(), amount: Number(String(l[ix.amount]).replace(/[^0-9.-]/g, '')), byName, by: m ? m.user_id : null });
     }
     return { rows, unknown: [...unknown], skipped };
+  }
+
+  /* ---------- daily brief: each person's money section (admins) ----------
+     Rows in brief_money_items are saved each morning by the Monarch routine (brief_money_push). Each row belongs
+     to one person and can only appear in that person's own brief. This screen flips enabled; figures are read-only. */
+  async function viewBrief() {
+    if (!isAdmin()) { app.innerHTML = '<p class="pad muted">Only Kevin can change what goes in the brief.</p>'; return; }
+    const [it, su] = await Promise.all([sb.from('brief_money_items').select('*').order('sort').order('label'), sb.rpc('brief_money_setup')]);
+    if (it.error || su.error) { app.innerHTML = `<div class="stack"><div><span class="eyebrow">Kevin only</span><h1>Daily brief</h1></div><p class="callout">The brief's money section isn't set up in the database yet (migration 027). ${esc((it.error || su.error).message || '')}</p></div>`; return; }
+    const items = it.data || [], setup = su.data || { people: [], recipients: [] };
+    const t = todayISO(), dayOf = (ts) => new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ts));
+    const timeOf = (ts) => new Date(ts).toLocaleTimeString('en-US', { timeZone: TZ, hour: 'numeric', minute: '2-digit' });
+    const fresh = (i) => !!i.pushed_at && dayOf(i.pushed_at) === t;
+    const figure = (i) => i.kind === 'budget' ? `${money(i.amount, true)} of ${money(i.budget, true)}` : money(i.amount) + (i.change != null && Number(i.change) !== 0 ? ` (${Number(i.change) > 0 ? '▲' : '▼'} ${money(Math.abs(i.change))}${i.change_label ? ' ' + esc(i.change_label) : ''})` : '');
+    const last = items.map((i) => i.pushed_at).filter(Boolean).sort().pop();
+    const newN = items.filter((i) => i.is_new).length;
+    const order = M.slice().sort((a, b) => (a.role === b.role ? 0 : a.role === 'parent' ? -1 : 1) || a.display_name.localeCompare(b.display_name));
+    const taken = new Set(setup.people.filter((p) => p.gets_brief).map((p) => p.address));
+    const free = (setup.recipients || []).filter((r) => !taken.has(r));
+    const personCard = (m) => {
+      const mine = items.filter((i) => i.person === m.user_id), p = setup.people.find((x) => x.user_id === m.user_id) || {}, name = first(m.user_id);
+      const live = mine.filter((i) => i.enabled && fresh(i)).length, on = mine.filter((i) => i.enabled).length;
+      const addr = p.gets_brief
+        ? `<div class="note">Brief goes to ${esc(p.address)}${p.chosen ? ` <button class="rule" data-bm-addr-clear="${m.user_id}">use the login address</button>` : ''}</div>`
+        : `<div class="bm-warn"><b>No money section can reach ${esc(name)}.</b> The brief's recipient list has no address matching ${esc(name)}'s login (${esc(p.address || 'none')}).
+            ${free.length ? `<div class="row"><label>${esc(name)}'s brief address <select data-bm-addr="${m.user_id}"><option value="">Choose…</option>${free.map((r) => `<option>${esc(r)}</option>`).join('')}</select></label></div>` : '<div>Every address on the brief already belongs to someone else.</div>'}</div>`;
+      return `<section class="card bm-person"><div class="row between"><h3>${esc(name)}</h3><span class="note">${!mine.length ? 'Nothing saved yet' : !on ? 'No money section (everything is off)' : live ? `Today: ${live} item${live === 1 ? '' : 's'} in ${esc(name)}'s brief` : 'On, but no figures saved today'}</span></div>
+        ${addr}
+        ${mine.map((i) => `<div class="bm-item ${i.is_new ? 'new' : ''}"><label><input type="checkbox" data-bm="${i.id}" ${i.enabled ? 'checked' : ''} aria-label="Show ${esc(i.label)} in ${esc(name)}'s brief">
+            <span><b>${esc(i.label)}</b>${i.is_new ? '<span class="badge new">New</span>' : ''}${i.kind === 'budget' ? '<span class="badge">Budget</span>' : ''}
+            <span class="sub num">${figure(i)}${i.note ? ' · ' + esc(i.note) : ''} · ${fresh(i) ? 'saved today ' + esc(timeOf(i.pushed_at)) : '<span class="neg">not saved since ' + esc(fmtDate(dayOf(i.pushed_at))) + '</span>'}</span></span></label>
+          <span class="bm-acts">${i.is_new ? `<button class="rule" data-bm-keep="${i.id}">Keep off</button>` : ''}${fresh(i) ? '' : `<button class="rule" data-bm-del="${i.id}" data-label="${esc(i.label)}">Remove</button>`}</span></div>`).join('')
+          || `<div class="note">The morning routine hasn't saved anything for ${esc(name)}.</div>`}</section>`;
+    };
+    app.innerHTML = `<div class="stack"><div><span class="eyebrow">Kevin only</span><h1>Daily brief: money</h1></div>
+      <p class="note">Each person's 7 AM brief can carry a money section with only their own items, in their own copy of the email. The morning routine saves the figures from Monarch before 7; you choose here which ones each person sees. New items start switched off, and a figure that wasn't saved this morning is left out.</p>
+      <div class="callout">${last ? `Figures last saved ${dayOf(last) === t ? 'today' : esc(fmtDate(dayOf(last)))} at ${esc(timeOf(last))}.` : 'The morning routine has not saved any figures yet.'}${newN ? ` <b>${newN} new item${newN === 1 ? '' : 's'}</b> waiting for a decision.` : ''}</div>
+      ${order.map(personCard).join('')}
+      <p class="note">Switches take effect at the next 7 AM brief. Only you can open this screen; nobody else can read these rows, including their own.</p></div>`;
+    const done = async (res, msg) => { if (res.error) { toast('Could not save: ' + res.error.message); } else if (msg) toast(msg); await viewBrief(); };
+    app.querySelectorAll('[data-bm]').forEach((c) => c.onchange = async () => done(await sb.from('brief_money_items').update({ enabled: c.checked, is_new: false }).eq('id', c.dataset.bm), c.checked ? 'On: in the next brief' : 'Off'));
+    app.querySelectorAll('[data-bm-keep]').forEach((b) => b.onclick = async () => done(await sb.from('brief_money_items').update({ enabled: false, is_new: false }).eq('id', b.dataset.bmKeep), 'Kept off'));
+    app.querySelectorAll('[data-bm-del]').forEach((b) => b.onclick = async () => { if (!confirm(`Remove "${b.dataset.label}"? If the routine saves it again it comes back as new, switched off.`)) return; done(await sb.from('brief_money_items').delete().eq('id', b.dataset.bmDel), 'Removed'); });
+    app.querySelectorAll('[data-bm-addr]').forEach((sel) => sel.onchange = async () => { if (sel.value) done(await sb.from('brief_money_people').upsert({ user_id: sel.dataset.bmAddr, brief_email: sel.value }, { onConflict: 'user_id' }), 'Address saved'); });
+    app.querySelectorAll('[data-bm-addr-clear]').forEach((b) => b.onclick = async () => done(await sb.from('brief_money_people').delete().eq('user_id', b.dataset.bmAddrClear), 'Using the login address'));
   }
 
   /* ---------- start ---------- */

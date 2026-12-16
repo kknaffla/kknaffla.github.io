@@ -18,6 +18,8 @@
     transactions: (r) => canSee(r.account_id) || r.purchased_by === uid,
     budgets: (r) => isAdmin || settings.managers.includes(uid) || r.person === uid,
     money_sync: () => isAdmin,
+    brief_money_items: () => isAdmin,
+    brief_money_people: () => isAdmin,
   };
   const writable = { accounts: (r) => isAdmin || r.editors.includes(uid), budgets: () => isAdmin, category_rules: () => isAdmin, budget_categories: () => isAdmin, savings_goals: (r) => canChange(r.account_id), transactions: (r) => canChange(r.account_id) };
   const clone = (x) => JSON.parse(JSON.stringify(x));
@@ -60,6 +62,10 @@
     return api;
   }
   const rpc = {
+    // Mirrors brief_money_setup (migration 027): admins only; who each brief address belongs to.
+    brief_money_setup: () => { if (!isAdmin) return null; const rec = (DB.brief_recipients || []).map((r) => r.toLowerCase());
+      return { recipients: rec, people: (DB.members || []).map((m) => { const o = (DB.brief_money_people || []).find((p) => p.user_id === m.user_id); const address = String(o ? o.brief_email : m.email || '').toLowerCase();
+        return { user_id: m.user_id, name: m.display_name.split(' ')[0], address, chosen: !!o, gets_brief: rec.includes(address) }; }) }; },
     money_card_labels: () => (DB.accounts || []).filter((a) => (DB.transactions || []).some((t) => t.account_id === a.id && t.purchased_by === uid)).map(({ id, name, type, mask }) => ({ id, name, type, mask })),
     rotate_money_sync_key: () => { const t = crypto.randomUUID().replace(/-/g, '') + crypto.randomUUID().replace(/-/g, ''); DB.money_sync[0].token = t; return t; },
     money_apply_purchasers: ({ acct, rows }) => {
